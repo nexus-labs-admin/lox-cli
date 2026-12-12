@@ -299,6 +299,121 @@ fn intercom_password_only(before: &Element, after: &Element) -> bool {
         && strip(before) == strip(after)
 }
 
+/// Runtime heating setpoints and schedules edited in the Loxone App are stored
+/// in `/sys/custom/*.LoxCC` without altering `LoxAPP3.json` or `permissions.bin`.
+fn heating_runtime_only(before: &Element, after: &Element) -> bool {
+    const RUNTIME_MODIFIED_FLAG: u32 = 0x20;
+    let kind = before.attributes.get("Type").map(String::as_str);
+    if !matches!(kind, Some("HeatIRoomController2" | "HVACController"))
+        || after.attributes.get("Type").map(String::as_str) != kind
+    {
+        return false;
+    }
+    let runtime_def_keys: &[&str] = match kind {
+        Some("HeatIRoomController2") => &[
+            "TempO",
+            "TComfort",
+            "TComfortC",
+            "TComfortHC",
+            "TSaveL",
+            "TSaveU",
+            "TSave",
+            "TDeepSleep",
+            "TMax",
+            "TMin",
+            "TDiff",
+            "TShadeHeat",
+            "TShadeCool",
+            "TExcess",
+        ],
+        Some("HVACController") => &[
+            "Temp",
+            "TempLimitH",
+            "TempLimitC",
+            "TempAdditional",
+            "TempMin",
+        ],
+        _ => return false,
+    };
+    let normalize = |element: &Element| -> Option<Shape> {
+        let mut element = element.clone();
+        if let Some(wf) = element.attributes.get_mut("WF")
+            && let Ok(flags) = wf.parse::<u32>()
+        {
+            *wf = (flags & !RUNTIME_MODIFIED_FLAG).to_string();
+        }
+        for child in &mut element.children {
+            let Some(child) = child.as_mut_element() else {
+                continue;
+            };
+            if child.name == "Co" {
+                let key = child.attributes.get("K").map(String::as_str);
+                if key.is_some_and(|key| runtime_def_keys.contains(&key))
+                    && let Some(def) = child.attributes.get("Def")
+                {
+                    if !def.parse::<f64>().is_ok_and(f64::is_finite) {
+                        return None;
+                    }
+                    child.attributes.shift_remove("Def");
+                }
+                // Runtime overlays can reorder `<In>` wires on an unchanged connector.
+                if child.children.iter().all(|node| match node {
+                    XMLNode::Element(el) => el.name == "In",
+                    XMLNode::Text(text) => text.trim().is_empty(),
+                    _ => false,
+                }) {
+                    let mut inputs: Vec<Element> = child
+                        .children
+                        .drain(..)
+                        .filter_map(|node| match node {
+                            XMLNode::Element(el) => Some(el),
+                            _ => None,
+                        })
+                        .collect();
+                    inputs.sort_by_key(|el| {
+                        (
+                            el.attributes.get("Input").cloned().unwrap_or_default(),
+                            el.attributes.get("FLG").cloned().unwrap_or_default(),
+                            el.attributes
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect::<BTreeMap<_, _>>(),
+                        )
+                    });
+                    child.children = inputs.into_iter().map(XMLNode::Element).collect();
+                }
+            } else if kind == Some("HeatIRoomController2") && child.name == "Timer" {
+                if !child.children.iter().all(|node| match node {
+                    XMLNode::Element(el) => {
+                        el.name == "Entry"
+                            && el.children.is_empty()
+                            && el.attributes.keys().all(|k| {
+                                matches!(k.as_str(), "From" | "To" | "Ix" | "V" | "D" | "S")
+                            })
+                            && el
+                                .attributes
+                                .values()
+                                .all(|v| v.parse::<f64>().is_ok_and(f64::is_finite))
+                    }
+                    XMLNode::Text(text) => text.trim().is_empty(),
+                    _ => false,
+                }) {
+                    return None;
+                }
+                if let Some(count) = child.attributes.get("N") {
+                    if count.parse::<u32>().is_err() {
+                        return None;
+                    }
+                    child.attributes.shift_remove("N");
+                }
+                child.children.clear();
+            }
+        }
+        Some(shape(&element, true))
+    };
+    matches!((normalize(before), normalize(after)), (Some(a), Some(b)) if a == b)
+}
+
 /// Identities that make a block part of the app through another control.
 fn references(root: &Element, result: &mut BTreeSet<String>) {
     for (key, value) in &root.attributes {
@@ -505,7 +620,8 @@ pub(super) fn validate(
         let neutral = |element: &Element| app_neutral(element, &app_ids, &linked);
         match (before, after) {
             (Some((old_parent, old)), Some((new_parent, new)))
-                if old_parent == new_parent && intercom_password_only(old, new) =>
+                if old_parent == new_parent
+                    && (intercom_password_only(old, new) || heating_runtime_only(old, new)) =>
             {
                 continue;
             }

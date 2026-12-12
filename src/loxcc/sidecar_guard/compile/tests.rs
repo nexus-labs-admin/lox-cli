@@ -826,6 +826,80 @@ fn catalogued_virtual_output_transport_preserves_native_sidecars() {
 }
 
 #[test]
+fn heating_runtime_parameter_and_timer_edits_preserve_native_sidecars() {
+    let room_uuid = "9d100000-0000-0001-ffff000000000000";
+    let hvac_uuid = "9d200000-0000-0001-ffff000000000000";
+    let base_controls = format!(
+        r#"    <C Type="HeatIRoomController2" V="179" U="{room_uuid}" Title="Bathroom" WF="16384">
+      <Co K="Reset" Nc="2" U="9d100000-0000-0002-ffff000000000000">
+        <In Input="a"/>
+        <In Input="b"/>
+      </Co>
+      <Co K="TempO" Def="0.2" U="9d100000-0000-0003-ffff000000000000"/>
+      <Co K="TComfort" Def="24" U="9d100000-0000-0004-ffff000000000000"/>
+      <Co K="TComfortC" Def="24" U="9d100000-0000-0005-ffff000000000000"/>
+      <Timer M="5" UserModes="1" DefValue="0" N="1" Modes="m1,m2">
+        <Entry To="1440" V="2"/>
+      </Timer>
+      <IoData Visu="true" Pr="1b000000-0000-0001-ffff000000000000" Cr="1c000000-0000-0001-ffff000000000000"/>
+    </C>
+    <C Type="HVACController" V="179" U="{hvac_uuid}" Title="Infra Panel" WF="268451840">
+      <Co K="Temp" Def="11.2" U="9d200000-0000-0002-ffff000000000000"/>
+      <Co K="Stop" Nc="2" U="9d200000-0000-0003-ffff000000000000">
+        <In Input="c"/>
+        <In Input="d"/>
+      </Co>
+      <IoData Pr="1b000000-0000-0001-ffff000000000000" Cr="1c000000-0000-0001-ffff000000000000"/>
+    </C>
+"#
+    );
+    let base_xml = edited(&base_controls);
+    let mut app: Value = serde_json::from_str(CATALOGUE).unwrap();
+    app["controls"][format!("U:{room_uuid}")] = json!({
+        "name": "Bathroom", "type": "IRoomControllerV2", "uuidAction": room_uuid,
+        "states": {"tempTarget": room_uuid}
+    });
+    app["controls"][format!("U:{hvac_uuid}")] = json!({
+        "name": "Infra Panel", "type": "HVACController", "uuidAction": hvac_uuid,
+        "states": {"active": hvac_uuid}
+    });
+    let source = archive(&base_xml, &app.to_string(), &source_permissions());
+    let updated = base_xml
+        .replace(r#"WF="16384""#, r#"WF="16416""#)
+        .replace(r#"WF="268451840""#, r#"WF="268451872""#)
+        .replace("<In Input=\"a\"/>\n        <In Input=\"b\"/>", "<In Input=\"b\"/>\n        <In Input=\"a\"/>")
+        .replace("<In Input=\"c\"/>\n        <In Input=\"d\"/>", "<In Input=\"d\"/>\n        <In Input=\"c\"/>")
+        .replace(r#"K="TempO" Def="0.2""#, r#"K="TempO" Def="-4.2""#)
+        .replace(r#"K="TComfort" Def="24""#, r#"K="TComfort" Def="20""#)
+        .replace(r#"K="TComfortC" Def="24""#, r#"K="TComfortC" Def="20""#)
+        .replace(r#"K="Temp" Def="11.2""#, r#"K="Temp" Def="-3.3""#)
+        .replace(
+            r#"N="1" Modes="m1,m2">
+        <Entry To="1440" V="2"/>"#,
+            r#"N="2" Modes="m1,m2">
+        <Entry To="1440" V="2"/>
+        <Entry From="540" To="1320" Ix="1" V="1"/>"#,
+        );
+    let repacked = repack_zip(&source, updated.as_bytes()).unwrap();
+    validate_archive_deployment(&source, &repacked, updated.as_bytes()).unwrap();
+    for name in ["LoxAPP3.json", "permissions.bin"] {
+        assert_eq!(member(&repacked, name), member(&source, name));
+    }
+
+    // Reject structural, visibility, mode, non-runtime WF, rewiring and non-numeric edits.
+    for rejected in [
+        updated.replace(r#"Visu="true""#, r#"Visu="false""#),
+        updated.replace(r#"Modes="m1,m2""#, r#"Modes="m1,m3""#),
+        updated.replace(r#"WF="16416""#, r#"WF="16385""#),
+        updated.replace(r#"<In Input="a"/>"#, r#"<In Input="x"/>"#),
+        updated.replace(r#"K="TComfort" Def="20""#, r#"K="TComfort" Def="bad""#),
+        updated.replace(r#"Title="Bathroom""#, r#"Title="Bathroom" RGR="other""#),
+    ] {
+        assert!(repack_zip(&source, rejected.as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn plumbing_outside_the_app_deploys_without_sidecar_changes() {
     // Additions, edits and removals of logic and I/O plumbing, as in real projects.
     unchanged(&edited(
